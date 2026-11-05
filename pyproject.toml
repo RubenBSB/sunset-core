@@ -1,6 +1,6 @@
 [project]
 name = "sunset-core"
-version = "0.1.7"
+version = "0.1.8"
 description = "🌅 Reusable async services for AI applications — auth, LLM, RAG, storage, pub/sub, and more."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -80,12 +80,15 @@ observability = [
     "opentelemetry-instrumentation-redis>=0.46b0",
     "opentelemetry-instrumentation-httpx>=0.46b0",
 ]
+webpush = [
+    "pywebpush>=2.0.0",
+]
 youtube = [
     "youtube-transcript-api>=1.0.0",
     "yt-dlp>=2024.0.0",
 ]
 all = [
-    "sunset-core[auth,llm,retrieval,gcp,analytics,email,crawl,redis,asr,youtube,observability]",
+    "sunset-core[auth,llm,retrieval,gcp,analytics,email,crawl,redis,asr,youtube,observability,webpush]",
 ]
 dev = [
     "pytest>=8.0.0",

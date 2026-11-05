@@ -50,6 +50,7 @@ await svc.close()
 | `EmailSendService`      | Transactional email (Resend / SendGrid)                            |
 | `WhatsappService`       | WhatsApp Cloud API messaging + webhooks                            |
 | `SlackService`          | Slack OAuth v2 + Web API                                           |
+| `WebPushService`        | Web Push to browsers and installed web apps (iPhone included)      |
 | `AnalyticsService`      | PostHog event tracking                                             |
 | `MonitoringService`     | Google Cloud Monitoring                                            |
 | `CrawlService`          | Web crawling (Playwright / Firecrawl)                             |

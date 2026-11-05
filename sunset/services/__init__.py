@@ -32,6 +32,8 @@ __all__ = [
     "DuffelError",
     "BookingService",
     "BookingError",
+    "WebPushService",
+    "PushResult",
 ]
 
 
@@ -162,4 +164,12 @@ def __getattr__(name: str):
         from sunset.services.booking import BookingError
 
         return BookingError
+    if name == "WebPushService":
+        from sunset.services.webpush import WebPushService
+
+        return WebPushService
+    if name == "PushResult":
+        from sunset.services.webpush import PushResult
+
+        return PushResult
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
