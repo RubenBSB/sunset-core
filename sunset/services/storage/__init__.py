@@ -54,6 +54,7 @@ class StorageService:
                 self._emulator_public_host = os.getenv(
                     "STORAGE_EMULATOR_PUBLIC_HOST", "http://localhost:4443"
                 )
+                self._emulator_buckets: set = set()
                 self._ensure_emulator_bucket()
                 self._initialized = True
                 logger.info(
@@ -88,21 +89,23 @@ class StorageService:
             )
         return sa_email
 
-    def _ensure_emulator_bucket(self):
-        """Create the bucket in the emulator if it doesn't exist.
+    def _ensure_emulator_bucket(self, name: Optional[str] = None):
+        """Create a bucket (the main one by default) in the emulator if it
+        doesn't exist.
 
         Idempotent across processes: `bucket.exists()` is unreliable on
         fake-gcs-server, and another process (e.g. a worker) may have created the
         bucket already, so we tolerate the 409 Conflict instead of crashing."""
         from google.api_core.exceptions import Conflict
 
-        bucket = self._client.bucket(self.bucket_name)
+        bucket = self._client.bucket(name or self.bucket_name)
         try:
             if not bucket.exists():
                 self._client.create_bucket(bucket)
-                logger.info(f"Created emulator bucket: {self.bucket_name}")
+                logger.info(f"Created emulator bucket: {bucket.name}")
         except Conflict:
             pass  # already created concurrently / exists() was stale — fine
+        self._emulator_buckets.add(bucket.name)
 
     @classmethod
     def get_instance(cls):
@@ -111,18 +114,33 @@ class StorageService:
             cls._instance = cls()
         return cls._instance
 
-    def _get_bucket(self):
-        """Get the storage bucket"""
-        return self._client.bucket(self.bucket_name)
+    def _get_bucket(self, name: Optional[str] = None):
+        """The project's main bucket, or the one named."""
+        if name and self._emulator_host and name not in self._emulator_buckets:
+            self._ensure_emulator_bucket(name)
+        return self._client.bucket(name or self.bucket_name)
+
+    def _locate(self, gcs_path: str) -> tuple[str, str]:
+        """(bucket, blob path) of a gs://bucket/path, or of a bare path in
+        the main bucket."""
+        if gcs_path.startswith("gs://"):
+            bucket, _, blob_path = gcs_path[len("gs://") :].partition("/")
+            return bucket, blob_path
+        return self.bucket_name, gcs_path
+
+    def _blob(self, gcs_path: str):
+        bucket, blob_path = self._locate(gcs_path)
+        return self._get_bucket(bucket).blob(blob_path)
 
     def upload_file(
         self,
         data: bytes,
         destination_path: str,
         content_type: Optional[str] = None,
+        bucket: Optional[str] = None,
     ) -> str:
         """
-        Upload a file to GCS.
+        Upload a file to GCS (the main bucket unless `bucket` names another).
 
         Args:
             data: File content as bytes
@@ -132,17 +150,53 @@ class StorageService:
         Returns:
             The GCS path (gs://bucket/path)
         """
-        bucket = self._get_bucket()
-        blob = bucket.blob(destination_path)
+        blob = self._get_bucket(bucket).blob(destination_path)
 
         blob.upload_from_string(
             data,
             content_type=content_type or "application/octet-stream",
         )
 
-        gcs_path = f"gs://{self.bucket_name}/{destination_path}"
+        gcs_path = f"gs://{bucket or self.bucket_name}/{destination_path}"
         logger.info(f"Uploaded file to {gcs_path}")
         return gcs_path
+
+    def upload_from_filename(
+        self,
+        filename: str,
+        destination_path: str,
+        content_type: Optional[str] = None,
+        bucket: Optional[str] = None,
+    ) -> str:
+        """Upload a file from disk, without holding it in memory. Returns the
+        GCS path (gs://bucket/path)."""
+        blob = self._get_bucket(bucket).blob(destination_path)
+        blob.upload_from_filename(
+            filename, content_type=content_type or "application/octet-stream"
+        )
+        return f"gs://{bucket or self.bucket_name}/{destination_path}"
+
+    def download_to_filename(self, gcs_path: str, filename: str) -> None:
+        """Write a blob to disk, without holding it in memory."""
+        self._blob(gcs_path).download_to_filename(filename)
+
+    def move_file(self, gcs_path: str, bucket: str) -> str:
+        """Move a blob to another bucket under the same path, inside the
+        cloud (the bytes never come through here): how a file leaves the
+        bucket it was uploaded to for a colder one. It takes the class of
+        the bucket it lands in. Returns the new GCS path."""
+        source_bucket, blob_path = self._locate(gcs_path)
+        if source_bucket == bucket:
+            raise ValueError(f"{gcs_path} is already in {bucket}")
+        source = self._get_bucket(source_bucket).blob(blob_path)
+        target = self._get_bucket(bucket).blob(blob_path)
+        token = None
+        while True:
+            token, _, _ = target.rewrite(source, token=token)
+            if token is None:
+                break
+        source.delete()
+        return f"gs://{bucket}/{blob_path}"
 
     def create_upload_session(
         self,
@@ -199,21 +253,14 @@ class StorageService:
         Returns:
             A signed URL for downloading the file
         """
-        # Parse gcs_path if it's a full gs:// URL
-        if gcs_path.startswith("gs://"):
-            # Extract path after bucket name
-            parts = gcs_path.replace("gs://", "").split("/", 1)
-            blob_path = parts[1] if len(parts) > 1 else ""
-        else:
-            blob_path = gcs_path
+        bucket_name, blob_path = self._locate(gcs_path)
 
         # Emulator: return direct URL using the public host (reachable from browser)
         if self._emulator_host:
             encoded_path = quote(blob_path, safe="")
-            return f"{self._emulator_public_host}/storage/v1/b/{self.bucket_name}/o/{encoded_path}?alt=media"
+            return f"{self._emulator_public_host}/storage/v1/b/{bucket_name}/o/{encoded_path}?alt=media"
 
-        bucket = self._get_bucket()
-        blob = bucket.blob(blob_path)
+        blob = self._get_bucket(bucket_name).blob(blob_path)
 
         # Check if credentials can sign directly (service account key)
         if hasattr(self._credentials, "sign_bytes"):
@@ -250,14 +297,7 @@ class StorageService:
         (or the local emulator), so this is the reliable way to serve private
         objects to a browser that can't reach GCS directly — proxy through the
         API instead of handing out a signed URL."""
-        if gcs_path.startswith("gs://"):
-            parts = gcs_path.replace("gs://", "").split("/", 1)
-            blob_path = parts[1] if len(parts) > 1 else ""
-        else:
-            blob_path = gcs_path
-
-        bucket = self._get_bucket()
-        blob = bucket.blob(blob_path)
+        blob = self._blob(gcs_path)
         return blob.download_as_bytes()
 
     def delete_file(self, gcs_path: str) -> bool:
@@ -270,14 +310,7 @@ class StorageService:
         Returns:
             True if deleted, False if not found
         """
-        if gcs_path.startswith("gs://"):
-            parts = gcs_path.replace("gs://", "").split("/", 1)
-            blob_path = parts[1] if len(parts) > 1 else ""
-        else:
-            blob_path = gcs_path
-
-        bucket = self._get_bucket()
-        blob = bucket.blob(blob_path)
+        blob = self._blob(gcs_path)
 
         if blob.exists():
             blob.delete()
@@ -289,12 +322,5 @@ class StorageService:
 
     def file_exists(self, gcs_path: str) -> bool:
         """Check if a file exists in GCS"""
-        if gcs_path.startswith("gs://"):
-            parts = gcs_path.replace("gs://", "").split("/", 1)
-            blob_path = parts[1] if len(parts) > 1 else ""
-        else:
-            blob_path = gcs_path
-
-        bucket = self._get_bucket()
-        blob = bucket.blob(blob_path)
+        blob = self._blob(gcs_path)
         return blob.exists()

@@ -13,6 +13,7 @@ __all__ = [
     "MonitoringService",
     "RetrievalService",
     "MultimodalEmbeddingService",
+    "GemmaEmbeddingService",
     "ChatService",
     "CrawlService",
     "FirecrawlService",
@@ -88,6 +89,10 @@ def __getattr__(name: str):
         from sunset.services.retrieval.multimodal import MultimodalEmbeddingService
 
         return MultimodalEmbeddingService
+    if name == "GemmaEmbeddingService":
+        from sunset.services.retrieval.gemma import GemmaEmbeddingService
+
+        return GemmaEmbeddingService
     if name == "ChatService":
         from sunset.services.chat import ChatService
 

@@ -61,6 +61,15 @@ url = storage.generate_signed_url(gcs_path, expiration_minutes=15)
 url = storage.create_upload_session("videos/show.mp4", "video/mp4", size=total)
 held = storage.upload_chunk(url, piece, offset=0, total=total)  # bytes the bucket holds
 
+# Large files go through the disk, never through memory
+storage.download_to_filename(gcs_path, "/tmp/show.mp4")
+storage.upload_from_filename("/tmp/preview.mp4", "videos/preview.mp4", "video/mp4")
+
+# Another bucket of the project: name it on upload, or use its gs:// path
+# anywhere a path is taken. `move_file` sends a blob to another bucket inside
+# the cloud (hot to cold storage); it takes the class of the bucket it lands in.
+cold_path = storage.move_file(gcs_path, "myapp-originals-prod")
+
 # Delete
 storage.delete_file(gcs_path)
 

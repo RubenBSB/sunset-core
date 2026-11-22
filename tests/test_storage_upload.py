@@ -35,3 +35,14 @@ def test_a_bucket_holding_nothing_asks_from_the_start():
     with patch("sunset.services.storage.requests.put") as put:
         put.return_value = _answer(308)
         assert _service().upload_chunk("https://session", b"x" * 5, 0, 25) == 0
+
+
+def test_a_move_to_the_bucket_a_file_is_in_is_refused():
+    service = _service()
+    service.bucket_name = "hot"
+    try:
+        service.move_file("gs://hot/a/b.mp4", "hot")
+    except ValueError as error:
+        assert "already in hot" in str(error)
+    else:
+        raise AssertionError("the move would have deleted the file")
