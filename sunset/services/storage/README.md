@@ -56,6 +56,11 @@ gcs_path = storage.upload_file(
 # Generate signed URL (time-limited access)
 url = storage.generate_signed_url(gcs_path, expiration_minutes=15)
 
+# A file too large for one request: open a session, send it piece by piece
+# (every piece but the last a multiple of 256 KiB). Keep the URL on the server.
+url = storage.create_upload_session("videos/show.mp4", "video/mp4", size=total)
+held = storage.upload_chunk(url, piece, offset=0, total=total)  # bytes the bucket holds
+
 # Delete
 storage.delete_file(gcs_path)
 

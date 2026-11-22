@@ -5,6 +5,7 @@ from typing import Optional
 from urllib.parse import quote
 
 import google.auth.credentials
+import requests
 from google.auth import default
 from google.auth.transport import requests as google_requests
 from google.cloud import storage
@@ -142,6 +143,46 @@ class StorageService:
         gcs_path = f"gs://{self.bucket_name}/{destination_path}"
         logger.info(f"Uploaded file to {gcs_path}")
         return gcs_path
+
+    def create_upload_session(
+        self,
+        destination_path: str,
+        content_type: Optional[str] = None,
+        size: Optional[int] = None,
+    ) -> str:
+        """Open a resumable upload for a file too large to hold in one request.
+
+        Returns the session URL: send the bytes to it in order with
+        `upload_chunk`. The URL alone grants the write, so keep it on the
+        server. An unfinished session expires after a week.
+        """
+        blob = self._get_bucket().blob(destination_path)
+        return blob.create_resumable_upload_session(
+            content_type=content_type or "application/octet-stream", size=size
+        )
+
+    def upload_chunk(
+        self, session_url: str, data: bytes, offset: int, total: int
+    ) -> int:
+        """Send the next bytes of a resumable upload, `offset` being where they
+        start in the file. Every chunk but the last must be a multiple of
+        256 KiB. Returns how many bytes the bucket holds: `total` once the
+        file is complete, where to send from next otherwise."""
+        response = requests.put(
+            session_url,
+            data=data,
+            headers={
+                "Content-Range": f"bytes {offset}-{offset + len(data) - 1}/{total}"
+            },
+            timeout=120,
+        )
+        if response.status_code in (200, 201):
+            return total
+        if response.status_code == 308:
+            held = response.headers.get("Range")
+            return int(held.rsplit("-", 1)[1]) + 1 if held else 0
+        response.raise_for_status()
+        raise RuntimeError(f"Unexpected upload response: {response.status_code}")
 
     def generate_signed_url(
         self,
