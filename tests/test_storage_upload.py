@@ -2,7 +2,12 @@
 
 from unittest.mock import MagicMock, patch
 
-from sunset.services.storage import StorageService
+import pytest
+
+# The storage service needs the `gcp` extra: skipped where it is not installed.
+pytest.importorskip("google.cloud.storage")
+
+from sunset.services.storage import StorageService  # noqa: E402
 
 
 def _service() -> StorageService:
