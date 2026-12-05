@@ -6,6 +6,7 @@ __all__ = [
     "WhatsappService",
     "extract_webhook_message",
     "EmailSendService",
+    "SendResult",
     "StorageService",
     "PubSubService",
     "AnalyticsService",
@@ -61,6 +62,10 @@ def __getattr__(name: str):
         from sunset.services.email import EmailSendService
 
         return EmailSendService
+    if name == "SendResult":
+        from sunset.services.email import SendResult
+
+        return SendResult
     if name == "StorageService":
         from sunset.services.storage import StorageService
 
