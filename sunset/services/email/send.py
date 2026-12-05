@@ -87,9 +87,13 @@ class SendResult:
 class EmailSendService:
     _instance = None
 
-    def __init__(self):
+    def __init__(self, engine: str | None = None):
+        """`engine` overrides EMAIL_ENGINE, e.g. a bulk sender on SES next to a
+        transactional sender on Resend in the same project."""
         secrets = get_secrets()
-        self.engine = (secrets.get_secret("EMAIL_ENGINE", "resend") or "resend").lower()
+        self.engine = (
+            engine or secrets.get_secret("EMAIL_ENGINE", "resend") or "resend"
+        ).lower()
         self.from_email = secrets.get_secret("EMAIL_FROM", "onboarding@resend.dev")
         self.resend_api_key = secrets.get_secret("RESEND_API_KEY", "")
         self.sendgrid_api_key = secrets.get_secret("SENDGRID_API_KEY", "")

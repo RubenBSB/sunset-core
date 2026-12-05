@@ -412,3 +412,11 @@ def test_other_provider_network_errors(monkeypatch, engine):
     monkeypatch.setattr(target, "send", fail)
     svc = _svc(engine=engine, resend_api_key="test", sendgrid_api_key="test")
     assert _send_message(svc).retryable is True
+
+
+def test_engine_argument_overrides_environment(monkeypatch):
+    monkeypatch.setenv("EMAIL_ENGINE", "resend")
+    from sunset.services.email.send import EmailSendService
+
+    assert EmailSendService(engine="log").engine == "log"
+    assert EmailSendService(engine="log").is_enabled()
