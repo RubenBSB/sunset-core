@@ -12,7 +12,7 @@ pip install "sunset-core[llm]"       # add the LLM providers
 pip install "sunset-core[all]"       # everything
 ```
 
-Extras map to service groups: `auth`, `llm`, `retrieval`, `gcp`, `analytics`, `email`, `crawl`, `redis`, `asr`, `youtube`, `observability`.
+Extras map to service groups: `auth`, `llm`, `retrieval`, `gcp`, `analytics`, `email`, `ses`, `crawl`, `redis`, `asr`, `youtube`, `observability`.
 
 ## Usage
 
@@ -47,7 +47,7 @@ await svc.close()
 | `StorageService`        | GCS upload, signed URLs, deletion                                  |
 | `PubSubService`         | Google Cloud Pub/Sub messaging                                     |
 | `SecretsService`        | Google Secret Manager                                              |
-| `EmailSendService`      | Transactional email (Resend / SendGrid)                            |
+| `EmailSendService`      | Email (Amazon SES / Resend / SendGrid / log)                            |
 | `WhatsappService`       | WhatsApp Cloud API messaging + webhooks                            |
 | `SlackService`          | Slack OAuth v2 + Web API                                           |
 | `WebPushService`        | Web Push to browsers and installed web apps (iPhone included)      |

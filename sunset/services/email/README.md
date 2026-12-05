@@ -1,51 +1,147 @@
-# Email services
+# Services email
 
-This package holds **two** independent services:
+Deux services indépendants :
 
-- **`EmailSendService`** — outbound transactional send (Resend / SendGrid). See [below](#emailsendservice).
-- **`EmailService`** — inbound IMAP listener (IDLE) for receiving emails. See [below](#emailservice-imap).
+- **`EmailSendService`** : envoi via Amazon SES v2, Resend, SendGrid ou journal local.
+- **`EmailService`** : réception IMAP, décrite plus bas.
 
-Install deps via the extra: `pip install "sunsetai[email]"` (pulls resend, sendgrid, aioimaplib).
-
----
+Installation : `pip install "sunset-core[email]"` (boto3, resend, sendgrid, aioimaplib).
+Pour SES seul : `pip install "sunset-core[ses]"`. Les SDK sont importés à la demande ;
+le moteur `log` ne nécessite aucun SDK email.
 
 ## EmailSendService
 
-Outbound **transactional email** with a pluggable engine (Resend or SendGrid).
+### Configuration
 
-### Config
+Variables d’environnement (ou Secret Manager, sauf les identifiants AWS gérés par boto3) :
 
-Read from environment variables (or Secret Manager in non-local envs):
+| Variable | Rôle | Défaut |
+| --- | --- | --- |
+| `EMAIL_ENGINE` | `ses`, `resend`, `sendgrid` ou `log` | `resend` |
+| `EMAIL_FROM` | Expéditeur, par exemple `Équipe <bonjour@example.com>` | `onboarding@resend.dev` |
+| `AWS_REGION` | Région SES, prioritaire sur `SES_REGION` | — |
+| `SES_REGION` | Région SES si `AWS_REGION` est vide ou absente | — |
+| `SES_CONFIGURATION_SET` | Configuration set SES pour événements et suivi | Aucun |
+| `RESEND_API_KEY` | Clé Resend | — |
+| `SENDGRID_API_KEY` | Clé SendGrid | — |
 
-| Key                | Purpose                                    | Default                 |
-| ------------------ | ------------------------------------------ | ----------------------- |
-| `EMAIL_ENGINE`     | `resend` or `sendgrid`                     | `resend`                |
-| `EMAIL_FROM`       | Default sender (`"Acme <hello@acme.com>"`) | `onboarding@resend.dev` |
-| `RESEND_API_KEY`   | API key when engine = `resend`             | —                       |
-| `SENDGRID_API_KEY` | API key when engine = `sendgrid`           | —                       |
+SES utilise la chaîne standard d’identifiants boto3 : variables `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` et éventuellement `AWS_SESSION_TOKEN`, profil (`AWS_PROFILE`),
+ou rôle IAM. Aucun identifiant AWS n’est lu dans Secret Manager par ce service.
+`is_enabled()` vaut vrai dès qu’une région SES est définie ; il ne valide ni les
+identifiants, ni le domaine, ni les quotas. Pour `log`, il vaut toujours vrai.
 
-Engine SDKs are imported lazily, so only the selected engine's package must be installed.
-
-### Usage
+### Compatibilité
 
 ```python
 from sunset.services import EmailSendService
 
 ok = await EmailSendService.get_instance().send(
     to="user@example.com",
-    subject="Welcome",
-    html="<p>Hello!</p>",
-    # from_email=...  # optional, overrides EMAIL_FROM
-    # text=...        # optional plain-text part
+    subject="Bienvenue",
+    html="<p>Bonjour</p>",
+    text="Bonjour",
+    # from_email="Équipe <bonjour@example.com>",
 )
 ```
 
-`send()` runs the blocking SDK call off the event loop and **never raises**: with no API key
-(or on a provider error) it logs and returns `False`, so a flow's success never depends on email
-delivery. Switch providers by changing `EMAIL_ENGINE` — no code change.
+La signature de `send()` est conservée. Cette méthode délègue à `send_message()`
+et retourne uniquement `result.ok`. Les appels bloquants des SDK s’exécutent dans
+un thread. Les erreurs de configuration ou du fournisseur retournent un échec,
+sans exception vers l’appelant. L’annulation d’une tâche asyncio reste propagée.
 
-> Resend rejects unverified `from` domains. `onboarding@resend.dev` works out of the box in test
-> mode (delivers only to the account owner); set `EMAIL_FROM` to a verified-domain address for prod.
+### Envoi en nombre avec SES
+
+Configurer `EMAIL_ENGINE=ses`, `AWS_REGION=eu-west-3`, un `EMAIL_FROM` vérifié et,
+si nécessaire, `SES_CONFIGURATION_SET=newsletter`. Le worker appelle la méthode
+suivante **une fois par destinataire** avec ses propres liens de désinscription :
+
+```python
+from sunset.services import EmailSendService, SendResult
+
+sender = EmailSendService.get_instance()
+result: SendResult = await sender.send_message(
+    to="destinataire@example.com",
+    subject="Les nouvelles de votre territoire",
+    html=(
+        "<p>Bonjour, voici les nouvelles auxquelles vous êtes inscrit.</p>"
+        "<p>Équipe de campagne — 1 rue Exemple, 75001 Paris</p>"
+        '<a href="https://app.example.com/n/u/JETON">Se désinscrire</a>'
+    ),
+    text=(
+        "Bonjour, voici les nouvelles auxquelles vous êtes inscrit.\n"
+        "Équipe de campagne — 1 rue Exemple, 75001 Paris\n"
+        "Se désinscrire : https://app.example.com/n/u/JETON"
+    ),
+    from_email="Prénom Nom <lettre@news.bysunsetai.com>",
+    reply_to="equipe@example.com",
+    headers={
+        "List-Unsubscribe": (
+            "<https://app.example.com/n/u/JETON>, "
+            "<mailto:unsubscribe@news.bysunsetai.com?subject=JETON>"
+        ),
+        "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+    },
+    configuration_set="newsletter",
+    tags={"newsletter_id": "42", "recipient_id": "123"},
+)
+# Le worker persiste result.message_id si result.ok ; sinon il examine
+# result.retryable et result.error pour décider du traitement.
+```
+
+`headers` et `tags` sont des dictionnaires de chaînes ; `reply_to` est une adresse.
+SES reçoit les en-têtes dans `Content.Simple.Headers`, le texte dans `Body.Text`,
+la réponse dans `ReplyToAddresses` et les tags dans `EmailTags`.
+Voir le [contrat officiel SES v2](https://docs.aws.amazon.com/boto3/latest/reference/services/sesv2/client/send_email.html).
+Resend et SendGrid reçoivent aussi texte, adresse de réponse et en-têtes, et
+renvoient un identifiant lorsqu’il est disponible. `configuration_set` et `tags`
+sont spécifiques à SES et ignorés par ces deux moteurs. Avec SES,
+`configuration_set=None` utilise le défaut ; `""` le désactive pour cet envoi.
+
+`SendResult` expose `ok: bool`, `message_id: str | None`, `retryable: bool` et
+`error: str | None`. Un succès signifie que le fournisseur a accepté le message,
+pas qu’il est arrivé en boîte de réception. Les limitations de débit, erreurs
+réseau SES et erreurs HTTP 5xx sont temporaires ; les rejets, identités non
+vérifiées, comptes suspendus ou en pause et autres 4xx sont définitifs.
+Un SDK ou des identifiants absents produisent aussi un échec définitif.
+
+Le service n’effectue aucune reprise automatique SES. Le worker gère débit,
+quotas, montée en charge et temporisation. Une erreur réseau après acceptation
+peut laisser l’état incertain : `retryable=True` ne garantit pas qu’une reprise
+sera sans doublon. Le worker doit conserver cet état et le rapprocher des
+événements du fournisseur avant toute reprise aveugle.
+
+### Délivrabilité et intégration Sillon
+
+Avant la production :
+
+- Vérifier le domaine d’envoi dans la région SES choisie ; activer Easy DKIM
+  2048 bits, un MAIL FROM personnalisé (`bounce.news.bysunsetai.com`) avec SPF,
+  et DMARC aligné. Sortir du bac à sable SES et vérifier les quotas autorisés.
+- Configurer les événements du configuration set (livraisons, rebonds, plaintes,
+  rejets et, si souhaité, ouvertures/clics) vers le traitement SNS du projet.
+- Fournir HTML et texte cohérents, une identité et une adresse postale, la raison
+  de réception, un lien visible et les deux en-têtes de désinscription. Les
+  destinations HTTPS et mailto de l’exemple doivent réellement être traitées.
+- Exclure désinscrits, rebonds définitifs et plaintes avant chaque envoi ; gérer
+  consentement, qualité des listes, débit et montée en charge côté application.
+
+Ces éléments contribuent à la délivrabilité ; aucun moteur ne garantit l’absence
+de classement en spam. Resend exige aussi un domaine vérifié en production.
+
+Sillon doit appeler `send_message()`, passer son `NEWSLETTER_CONFIGURATION_SET`
+en `configuration_set` et enregistrer `message_id` dans `provider_message_id`.
+Les variables `NEWSLETTER_*` restent gérées par Sillon. Pour choisir le moteur
+newsletter indépendamment des emails de service, créer une instance dédiée de
+`EmailSendService` et lui affecter `engine` depuis `NEWSLETTER_ENGINE` (défaut
+`log`), sans modifier le singleton partagé des emails transactionnels.
+
+### Développement local
+
+Avec `EMAIL_ENGINE=log`, aucun email ne sort, même si une clé Resend est présente.
+Le service écrit au niveau INFO les destinataires, contenu et options, puis
+renvoie `SendResult(ok=True, message_id="log-<uuid>")`. Utiliser des données de
+développement : contenu et liens de désinscription figurent dans les journaux.
 
 ---
 
