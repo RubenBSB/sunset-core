@@ -86,7 +86,8 @@ result: SendResult = await sender.send_message(
     tags={"newsletter_id": "42", "recipient_id": "123"},
 )
 # Le worker persiste result.message_id si result.ok ; sinon il examine
-# result.retryable et result.error pour décider du traitement.
+# result.uncertain, result.retryable et result.error pour décider du traitement.
+# Ne jamais renvoyer automatiquement si result.uncertain est vrai.
 ```
 
 `headers` et `tags` sont des dictionnaires de chaînes ; `reply_to` est une adresse.
@@ -98,18 +99,32 @@ renvoient un identifiant lorsqu’il est disponible. `configuration_set` et `tag
 sont spécifiques à SES et ignorés par ces deux moteurs. Avec SES,
 `configuration_set=None` utilise le défaut ; `""` le désactive pour cet envoi.
 
-`SendResult` expose `ok: bool`, `message_id: str | None`, `retryable: bool` et
-`error: str | None`. Un succès signifie que le fournisseur a accepté le message,
-pas qu’il est arrivé en boîte de réception. Les limitations de débit, erreurs
-réseau SES et erreurs HTTP 5xx sont temporaires ; les rejets, identités non
-vérifiées, comptes suspendus ou en pause et autres 4xx sont définitifs.
-Un SDK ou des identifiants absents produisent aussi un échec définitif.
+`SendResult` expose `ok: bool`, `message_id: str | None`, `retryable: bool`,
+`error: str | None` et `uncertain: bool = False`. Un succès signifie que le
+fournisseur a accepté le message, pas qu’il est arrivé en boîte de réception.
+Pour un échec (`ok=False`), les trois cas sont :
+
+| Cas | `retryable` | `uncertain` | Exemples et traitement |
+| --- | --- | --- | --- |
+| À réessayer | `True` | `False` | Connexion refusée, échec DNS ou délai de connexion avant envoi ; réponse HTTP 429, 5xx explicite ou code de limitation. Le worker peut réessayer avec temporisation. |
+| Incertain | `False` | `True` | Délai de lecture, réponse interrompue, délai générique ou erreur inattendue après l’appel d’envoi au SDK. La requête a pu être acceptée : ne jamais renvoyer automatiquement. |
+| Définitif | `False` | `False` | Autres 4xx, rejet du message, identité non vérifiée, compte suspendu ou en pause, configuration ou SDK absent. Corriger la cause avant un nouvel envoi. |
+
+`retryable` et `uncertain` ne sont jamais vrais ensemble. Une `ConnectionError`
+Requests n’est réessayable que si sa cause identifie un échec de connexion avant
+l’envoi ; une coupure pendant la réponse ou une cause inconnue reste incertaine.
+Les erreurs de préparation avant l’appel d’envoi sont définitives ; les erreurs
+connues de validation ou d’identifiants SES le restent aussi pendant cet appel.
+
+**Ne jamais renvoyer un incertain automatiquement**, même après un délai : le
+fournisseur a pu accepter l’email, et une reprise peut créer un doublon.
+Le worker conserve cet état pour le rapprocher des événements du fournisseur
+ou permettre une vérification manuelle. Seul `retryable=True` autorise une reprise
+automatique. `send()` conserve son résultat booléen et retourne `False` dans les
+trois cas ; une file d’envoi doit donc utiliser `send_message()`.
 
 Le service n’effectue aucune reprise automatique SES. Le worker gère débit,
-quotas, montée en charge et temporisation. Une erreur réseau après acceptation
-peut laisser l’état incertain : `retryable=True` ne garantit pas qu’une reprise
-sera sans doublon. Le worker doit conserver cet état et le rapprocher des
-événements du fournisseur avant toute reprise aveugle.
+quotas, montée en charge et temporisation.
 
 ### Délivrabilité et intégration Sillon
 

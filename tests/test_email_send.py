@@ -7,18 +7,35 @@ send/dispatch logic without coupling to secret resolution (get_secret is cached)
 import asyncio
 import builtins
 import logging
+from http.client import IncompleteRead, RemoteDisconnected
+from socket import gaierror
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.error import URLError
 from uuid import UUID
 
 import boto3
+import httpx
 import pytest
+import requests
 from botocore.exceptions import (
+    ConnectionClosedError,
+    ConnectTimeoutError,
     EndpointConnectionError,
+    HTTPClientError,
     NoCredentialsError,
+    ParamValidationError,
+    PartialCredentialsError,
     ReadTimeoutError,
 )
 from botocore.stub import Stubber
+from urllib3.exceptions import (
+    MaxRetryError,
+    NameResolutionError,
+    NewConnectionError,
+    ProtocolError,
+)
+from urllib3.exceptions import ReadTimeoutError as UrllibReadTimeoutError
 
 from sunset.services.email.send import EmailSendService, SendResult
 
@@ -173,6 +190,9 @@ def test_ses_default_set_override_and_client_reuse(ses):
         ("ThrottlingException", 400, True),
         ("TooManyRequests", 400, True),
         ("ServiceUnavailable", 503, True),
+        ("ServiceUnavailableException", 400, True),
+        ("RequestTimeout", 400, False),
+        ("RequestTimeoutException", 400, False),
         ("InternalFailure", 500, True),
         ("MessageRejected", 400, False),
         ("MailFromDomainNotVerifiedException", 400, False),
@@ -196,29 +216,20 @@ def test_ses_provider_errors(ses, code, status, retryable):
     assert result.ok is False
     assert result.message_id is None
     assert result.retryable is retryable
+    assert result.uncertain is False
     assert code in result.error
 
 
 @pytest.mark.parametrize(
-    "error,retryable",
-    [
-        (EndpointConnectionError(endpoint_url="https://ses.example.com"), True),
-        (ReadTimeoutError(endpoint_url="https://ses.example.com"), True),
-        (ConnectionError("Connexion interrompue"), True),
-        (NoCredentialsError(), False),
-        (ValueError("Adresse invalide"), False),
-    ],
+    "error", [NoCredentialsError(), ValueError("Configuration invalide")]
 )
-def test_ses_transport_and_config_errors(monkeypatch, error, retryable):
+def test_ses_errors_before_send_are_definitive(monkeypatch, error):
     def fail(*args, **kwargs):
         raise error
 
     monkeypatch.setattr(boto3, "client", fail)
     svc = _svc(engine="ses", ses_region="eu-west-3")
-    result = _send_message(svc)
-    assert not result.ok
-    assert result.retryable is retryable
-    assert result.error
+    assert _send_message(svc) == SendResult(ok=False, error=str(error))
 
 
 @pytest.mark.parametrize(
@@ -281,7 +292,12 @@ def test_log_never_sends_and_has_unique_ids(monkeypatch, caplog):
         result = _send_message(svc, text="Bonjour")
         second = _send_message(svc)
     assert svc.is_enabled()
-    assert result.ok and not result.retryable and result.error is None
+    assert (
+        result.ok
+        and not result.retryable
+        and not result.uncertain
+        and result.error is None
+    )
     assert result.message_id.startswith("log-")
     UUID(result.message_id[4:])
     assert result.message_id != second.message_id
@@ -347,6 +363,7 @@ def test_sendgrid_message_options_and_status(monkeypatch, status, retryable):
     )
     assert result.ok is (status == 202)
     assert result.retryable is retryable
+    assert result.uncertain is False
     assert result.message_id == ("sg-1" if status == 202 else None)
     assert bool(result.error) is (status != 202)
     assert sent["reply_to"] == {"email": "reply@example.com"}
@@ -355,14 +372,10 @@ def test_sendgrid_message_options_and_status(monkeypatch, status, retryable):
     assert {"type": "text/plain", "value": "Bonjour"} in sent["content"]
 
 
+@pytest.mark.parametrize("engine", ["resend", "sendgrid"])
 @pytest.mark.parametrize(
-    "engine,status,retryable",
-    [
-        ("resend", 429, True),
-        ("resend", 422, False),
-        ("sendgrid", 503, True),
-        ("sendgrid", 403, False),
-    ],
+    "status,retryable",
+    [(400, False), (403, False), (422, False), (429, True), (500, True), (503, True)],
 )
 def test_provider_exceptions(monkeypatch, engine, status, retryable):
     if engine == "resend":
@@ -388,30 +401,219 @@ def test_provider_exceptions(monkeypatch, engine, status, retryable):
     result = _send_message(svc)
     assert result.ok is False
     assert result.retryable is retryable
+    assert result.uncertain is False
     assert result.error
 
 
-@pytest.mark.parametrize("engine", ["resend", "sendgrid"])
-def test_other_provider_network_errors(monkeypatch, engine):
-    from urllib.error import URLError
+@pytest.fixture
+def provider_error(monkeypatch):
+    """Raise at the actual SDK send boundary and count attempts."""
 
-    import requests
-    import resend
-    import sendgrid
+    def run(engine, error):
+        attempts = []
 
-    target = resend.Emails if engine == "resend" else sendgrid.SendGridAPIClient
-    error = (
-        requests.exceptions.ConnectionError("Coupure")
-        if engine == "resend"
-        else URLError("Coupure")
+        def fail(*args, **kwargs):
+            attempts.append((args, kwargs))
+            raise error
+
+        svc = _svc(
+            engine=engine,
+            resend_api_key="test",
+            sendgrid_api_key="test",
+            ses_region="eu-west-3",
+        )
+        if engine == "ses":
+            svc._ses_client = SimpleNamespace(send_email=fail)
+        elif engine == "resend":
+            import resend
+
+            monkeypatch.setattr(resend.Emails, "send", fail)
+        else:
+            import sendgrid
+
+            monkeypatch.setattr(sendgrid.SendGridAPIClient, "send", fail)
+        result = _send_message(svc)
+        assert len(attempts) == 1
+        assert not result.ok
+        assert result.message_id is None
+        assert result.error == str(error)
+        assert not (result.retryable and result.uncertain)
+        return result
+
+    return run
+
+
+@pytest.mark.parametrize("engine", ["ses", "resend", "sendgrid"])
+@pytest.mark.parametrize(
+    "error,retryable,uncertain",
+    [
+        (ConnectionRefusedError("Connexion refusée"), True, False),
+        (gaierror("Résolution DNS impossible"), True, False),
+        (TimeoutError("Délai dépassé"), False, True),
+        (asyncio.TimeoutError("Délai asyncio dépassé"), False, True),
+        (ConnectionError("Connexion interrompue"), False, True),
+        (ConnectionResetError("Connexion coupée"), False, True),
+        (BrokenPipeError("Écriture interrompue"), False, True),
+        (IncompleteRead(b"partial response", 200), False, True),
+        (RemoteDisconnected("Réponse interrompue"), False, True),
+        (RuntimeError("Erreur inattendue après l'appel"), False, True),
+        (ValueError("Réponse illisible"), False, True),
+    ],
+)
+def test_common_sdk_errors(provider_error, engine, error, retryable, uncertain):
+    result = provider_error(engine, error)
+    assert result.retryable is retryable
+    assert result.uncertain is uncertain
+
+
+@pytest.mark.parametrize(
+    "error,retryable,uncertain",
+    [
+        (EndpointConnectionError(endpoint_url="https://ses.example.com"), True, False),
+        (ConnectTimeoutError(endpoint_url="https://ses.example.com"), True, False),
+        (ReadTimeoutError(endpoint_url="https://ses.example.com"), False, True),
+        (ConnectionClosedError(endpoint_url="https://ses.example.com"), False, True),
+        (HTTPClientError(error="Réponse illisible"), False, True),
+        (NoCredentialsError(), False, False),
+        (PartialCredentialsError(provider="env", cred_var="secret"), False, False),
+        (ParamValidationError(report="Adresse invalide"), False, False),
+    ],
+)
+def test_ses_sdk_errors(provider_error, error, retryable, uncertain):
+    result = provider_error("ses", error)
+    assert result.retryable is retryable
+    assert result.uncertain is uncertain
+
+
+@pytest.mark.parametrize(
+    "error,retryable,uncertain",
+    [
+        (httpx.ConnectError("Connexion refusée"), True, False),
+        (httpx.ConnectTimeout("Connexion expirée"), True, False),
+        (httpx.ReadTimeout("Lecture expirée"), False, True),
+        (httpx.RemoteProtocolError("Connexion fermée"), False, True),
+        (httpx.WriteTimeout("Écriture expirée"), False, True),
+        (httpx.ReadError("Lecture interrompue"), False, True),
+        (requests.ConnectTimeout("Connexion expirée"), True, False),
+        (requests.ReadTimeout("Lecture expirée"), False, True),
+        (requests.Timeout("Délai dépassé"), False, True),
+        (requests.ConnectionError("Origine inconnue"), False, True),
+        (requests.ConnectionError(ConnectionRefusedError()), True, False),
+        (
+            requests.ConnectionError(NewConnectionError(None, "Connexion refusée")),
+            True,
+            False,
+        ),
+        (
+            requests.ConnectionError(
+                MaxRetryError(
+                    None, "/emails", NewConnectionError(None, "Connexion refusée")
+                )
+            ),
+            True,
+            False,
+        ),
+        (
+            requests.ConnectionError(
+                MaxRetryError(
+                    None,
+                    "/emails",
+                    NameResolutionError("resend.example.com", None, gaierror()),
+                )
+            ),
+            True,
+            False,
+        ),
+        (
+            requests.ConnectionError(
+                ProtocolError("Connexion coupée", ConnectionResetError())
+            ),
+            False,
+            True,
+        ),
+        (
+            requests.ConnectionError(
+                UrllibReadTimeoutError(None, "/emails", "Lecture expirée")
+            ),
+            False,
+            True,
+        ),
+        (
+            requests.ConnectionError(
+                MaxRetryError(
+                    None,
+                    "/emails",
+                    UrllibReadTimeoutError(None, "/emails", "Lecture expirée"),
+                )
+            ),
+            False,
+            True,
+        ),
+        (requests.exceptions.ChunkedEncodingError("Réponse tronquée"), False, True),
+    ],
+)
+def test_resend_transport_errors(provider_error, error, retryable, uncertain):
+    result = provider_error("resend", error)
+    assert result.retryable is retryable
+    assert result.uncertain is uncertain
+
+
+@pytest.mark.parametrize(
+    "reason,retryable,uncertain",
+    [
+        (ConnectionRefusedError("Connexion refusée"), True, False),
+        (gaierror("Résolution DNS impossible"), True, False),
+        (TimeoutError("Délai dépassé"), False, True),
+        (ConnectionResetError("Connexion coupée"), False, True),
+        (IncompleteRead(b"partial", 200), False, True),
+        ("Origine inconnue", False, True),
+    ],
+)
+def test_sendgrid_url_errors(provider_error, reason, retryable, uncertain):
+    result = provider_error("sendgrid", URLError(reason))
+    assert result.retryable is retryable
+    assert result.uncertain is uncertain
+
+
+def test_send_result_rejects_conflicting_flags():
+    with pytest.raises(ValueError, match="incertain"):
+        SendResult(ok=False, retryable=True, uncertain=True)
+
+
+@pytest.mark.parametrize("engine", ["ses", "resend", "sendgrid"])
+def test_send_returns_false_for_uncertain_result(monkeypatch, engine):
+    svc = _svc(engine=engine)
+    monkeypatch.setattr(
+        svc,
+        "send_message",
+        AsyncMock(return_value=SendResult(ok=False, uncertain=True)),
     )
+    assert asyncio.run(svc.send(to="a@b.co", subject="s", html="h")) is False
 
-    def fail(*args, **kwargs):
-        raise error
 
-    monkeypatch.setattr(target, "send", fail)
-    svc = _svc(engine=engine, resend_api_key="test", sendgrid_api_key="test")
-    assert _send_message(svc).retryable is True
+@pytest.mark.parametrize("engine", ["ses", "resend", "sendgrid"])
+def test_response_parsing_errors_are_uncertain(monkeypatch, engine):
+    svc = _svc(
+        engine=engine,
+        ses_region="eu-west-3",
+        resend_api_key="test",
+        sendgrid_api_key="test",
+    )
+    malformed = object()
+    if engine == "ses":
+        svc._ses_client = SimpleNamespace(send_email=lambda **kw: malformed)
+    elif engine == "resend":
+        import resend
+
+        monkeypatch.setattr(resend.Emails, "send", lambda *a: malformed)
+    else:
+        import sendgrid
+
+        monkeypatch.setattr(sendgrid.SendGridAPIClient, "send", lambda *a: malformed)
+    result = _send_message(svc)
+    assert not result.ok
+    assert not result.retryable
+    assert result.uncertain
 
 
 def test_engine_argument_overrides_environment(monkeypatch):
