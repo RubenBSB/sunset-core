@@ -36,6 +36,8 @@ __all__ = [
     "BookingError",
     "WebPushService",
     "PushResult",
+    "GHSService",
+    "GHSError",
 ]
 
 
@@ -158,6 +160,14 @@ def __getattr__(name: str):
         from sunset.services.observability import instrument_fastapi
 
         return instrument_fastapi
+    if name == "GHSService":
+        from sunset.services.ghs import GHSService
+
+        return GHSService
+    if name == "GHSError":
+        from sunset.services.ghs import GHSError
+
+        return GHSError
     if name == "DuffelService":
         from sunset.services.duffel import DuffelService
 
