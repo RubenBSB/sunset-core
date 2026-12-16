@@ -48,6 +48,7 @@ ok = await EmailSendService.get_instance().send(
 
 `attachments` (optionnel, sur `send()` et `send_message()`) joint des fichiers au
 mail sur tous les moteurs : `from sunset.services.email import Attachment`.
+`cc` (optionnel, liste d’adresses) met des destinataires en copie.
 
 La signature de `send()` est conservée. Cette méthode délègue à `send_message()`
 et retourne uniquement `result.ok`. Les appels bloquants des SDK s’exécutent dans

@@ -195,6 +195,7 @@ class EmailSendService:
         from_email: Optional[str] = None,
         text: Optional[str] = None,
         attachments: Optional[list[Attachment]] = None,
+        cc: Optional[list[str]] = None,
     ) -> bool:
         """Send one email, preserving the original signature and boolean result."""
         result = await self.send_message(
@@ -204,6 +205,7 @@ class EmailSendService:
             from_email=from_email,
             text=text,
             attachments=attachments,
+            cc=cc,
         )
         return result.ok
 
@@ -220,10 +222,12 @@ class EmailSendService:
         configuration_set: str | None = None,
         tags: dict[str, str] | None = None,
         attachments: list[Attachment] | None = None,
+        cc: list[str] | None = None,
     ) -> SendResult:
         """Send to one recipient without raising provider/configuration errors.
 
-        ``attachments`` are joined to the mail as files, on every engine.
+        ``attachments`` are joined to the mail as files and ``cc`` addresses
+        receive a copy, on every engine.
         ``configuration_set`` and ``tags`` apply to SES only. None selects the
         configured default set; an empty string disables it for this message.
         No automatic retry: a network timeout may follow provider acceptance.
@@ -246,6 +250,7 @@ class EmailSendService:
                 configuration_set,
                 tags,
                 attachments or [],
+                cc or [],
             )
         except Exception as error:
             logger.error(
@@ -271,17 +276,19 @@ class EmailSendService:
         configuration_set: str | None,
         tags: dict[str, str] | None,
         attachments: list[Attachment],
+        cc: list[str],
     ) -> SendResult:
         send_started = False
         try:
             if self.engine == "log":
                 message_id = f"log-{uuid4()}"
                 logger.info(
-                    "Email simulé %s: from=%s to=%s subject=%s reply_to=%s headers=%s "
+                    "Email simulé %s: from=%s to=%s cc=%s subject=%s reply_to=%s headers=%s "
                     "configuration_set=%s tags=%s attachments=%s html=%s text=%s",
                     message_id,
                     sender,
                     to,
+                    cc,
                     subject,
                     reply_to,
                     headers,
@@ -331,6 +338,8 @@ class EmailSendService:
                     "Destination": {"ToAddresses": [to]},
                     "Content": {"Simple": simple},
                 }
+                if cc:
+                    payload["Destination"]["CcAddresses"] = cc
                 if reply_to:
                     payload["ReplyToAddresses"] = [reply_to]
                 selected_set = (
@@ -358,6 +367,8 @@ class EmailSendService:
                     payload["reply_to"] = reply_to
                 if headers:
                     payload["headers"] = headers
+                if cc:
+                    payload["cc"] = cc
                 if attachments:
                     payload["attachments"] = [
                         {
@@ -386,6 +397,8 @@ class EmailSendService:
                     message.reply_to = reply_to
                 for name, value in (headers or {}).items():
                     message.header = Header(name, value)
+                for address in cc:
+                    message.add_cc(address)
                 for a in attachments:
                     message.add_attachment(
                         SendGridFile(

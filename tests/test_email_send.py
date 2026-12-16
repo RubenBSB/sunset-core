@@ -323,6 +323,7 @@ def test_send_delegates_with_original_signature(monkeypatch, engine, ok):
         text="t",
         from_email="x@y.co",
         attachments=None,
+        cc=None,
     )
 
 
@@ -343,18 +344,20 @@ def test_resend_message_options(monkeypatch):
     assert sent["text"] == "Bonjour"
 
 
-def test_attachments_reach_every_engine(monkeypatch, ses, caplog):
+def test_attachments_and_copies_reach_every_engine(monkeypatch, ses, caplog):
     import resend
     import sendgrid
 
     pdf = Attachment("rider.pdf", b"%PDF-1.4 rider", "application/pdf")
     encoded = "JVBERi0xLjQgcmlkZXI="
+    copy = ["producer@example.com"]
 
     sent = {}
     monkeypatch.setattr(
         resend.Emails, "send", lambda p: sent.update(p) or {"id": "re-1"}
     )
-    assert _send_message(_svc(resend_api_key="test"), attachments=[pdf]).ok
+    assert _send_message(_svc(resend_api_key="test"), attachments=[pdf], cc=copy).ok
+    assert sent["cc"] == copy
     assert sent["attachments"] == [
         {"filename": "rider.pdf", "content": encoded, "content_type": "application/pdf"}
     ]
@@ -366,8 +369,9 @@ def test_attachments_reach_every_engine(monkeypatch, ses, caplog):
     monkeypatch.setattr(sendgrid.SendGridAPIClient, "send", send)
     svc = _svc(engine="sendgrid", sendgrid_api_key="test")
     assert asyncio.run(
-        svc.send(to="a@b.co", subject="s", html="<p>x</p>", attachments=[pdf])
+        svc.send(to="a@b.co", subject="s", html="<p>x</p>", attachments=[pdf], cc=copy)
     )
+    assert sent["personalizations"][0]["cc"] == [{"email": copy[0]}]
     assert sent["attachments"] == [
         {
             "content": encoded,
@@ -387,11 +391,13 @@ def test_attachments_reach_every_engine(monkeypatch, ses, caplog):
             "RawContent": b"%PDF-1.4 rider",
         }
     ]
+    payload["Destination"]["CcAddresses"] = copy
     stub.add_response("send_email", {"MessageId": "ses-1"}, payload)
-    assert _send_message(svc, attachments=[pdf]).ok
+    assert _send_message(svc, attachments=[pdf], cc=copy).ok
 
     with caplog.at_level(logging.INFO):
-        assert _send_message(_svc(engine="log"), attachments=[pdf]).ok
+        assert _send_message(_svc(engine="log"), attachments=[pdf], cc=copy).ok
+    assert "cc=['producer@example.com']" in caplog.text
     assert "('rider.pdf', 'application/pdf', 14)" in caplog.text
 
 
