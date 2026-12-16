@@ -42,8 +42,12 @@ ok = await EmailSendService.get_instance().send(
     html="<p>Bonjour</p>",
     text="Bonjour",
     # from_email="Équipe <bonjour@example.com>",
+    # attachments=[Attachment("rider.pdf", pdf_bytes, "application/pdf")],
 )
 ```
+
+`attachments` (optionnel, sur `send()` et `send_message()`) joint des fichiers au
+mail sur tous les moteurs : `from sunset.services.email import Attachment`.
 
 La signature de `send()` est conservée. Cette méthode délègue à `send_message()`
 et retourne uniquement `result.ok`. Les appels bloquants des SDK s’exécutent dans

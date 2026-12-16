@@ -37,7 +37,7 @@ from urllib3.exceptions import (
 )
 from urllib3.exceptions import ReadTimeoutError as UrllibReadTimeoutError
 
-from sunset.services.email.send import EmailSendService, SendResult
+from sunset.services.email.send import Attachment, EmailSendService, SendResult
 
 
 def _svc(**overrides) -> EmailSendService:
@@ -317,7 +317,12 @@ def test_send_delegates_with_original_signature(monkeypatch, engine, ok):
         is ok
     )
     send_message.assert_awaited_once_with(
-        to="a@b.co", subject="s", html="h", text="t", from_email="x@y.co"
+        to="a@b.co",
+        subject="s",
+        html="h",
+        text="t",
+        from_email="x@y.co",
+        attachments=None,
     )
 
 
@@ -336,6 +341,58 @@ def test_resend_message_options(monkeypatch):
     assert sent["reply_to"] == "reply@example.com"
     assert sent["headers"] == {"X-Test": "value"}
     assert sent["text"] == "Bonjour"
+
+
+def test_attachments_reach_every_engine(monkeypatch, ses, caplog):
+    import resend
+    import sendgrid
+
+    pdf = Attachment("rider.pdf", b"%PDF-1.4 rider", "application/pdf")
+    encoded = "JVBERi0xLjQgcmlkZXI="
+
+    sent = {}
+    monkeypatch.setattr(
+        resend.Emails, "send", lambda p: sent.update(p) or {"id": "re-1"}
+    )
+    assert _send_message(_svc(resend_api_key="test"), attachments=[pdf]).ok
+    assert sent["attachments"] == [
+        {"filename": "rider.pdf", "content": encoded, "content_type": "application/pdf"}
+    ]
+
+    def send(self, message):
+        sent.update(message.get())
+        return SimpleNamespace(status_code=202, headers={})
+
+    monkeypatch.setattr(sendgrid.SendGridAPIClient, "send", send)
+    svc = _svc(engine="sendgrid", sendgrid_api_key="test")
+    assert asyncio.run(
+        svc.send(to="a@b.co", subject="s", html="<p>x</p>", attachments=[pdf])
+    )
+    assert sent["attachments"] == [
+        {
+            "content": encoded,
+            "type": "application/pdf",
+            "filename": "rider.pdf",
+            "disposition": "attachment",
+        }
+    ]
+
+    svc, stub, _ = ses
+    payload = _ses_payload()
+    payload["Content"]["Simple"]["Attachments"] = [
+        {
+            "FileName": "rider.pdf",
+            "ContentType": "application/pdf",
+            "ContentDisposition": "ATTACHMENT",
+            "RawContent": b"%PDF-1.4 rider",
+        }
+    ]
+    stub.add_response("send_email", {"MessageId": "ses-1"}, payload)
+    assert _send_message(svc, attachments=[pdf]).ok
+
+    with caplog.at_level(logging.INFO):
+        assert _send_message(_svc(engine="log"), attachments=[pdf]).ok
+    assert "('rider.pdf', 'application/pdf', 14)" in caplog.text
 
 
 @pytest.mark.parametrize(

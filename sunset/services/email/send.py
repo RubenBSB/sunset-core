@@ -6,6 +6,7 @@ message IDs and distinguishes retryable, uncertain and definitive failures.
 """
 
 import asyncio
+import base64
 import logging
 from dataclasses import dataclass
 from socket import gaierror
@@ -118,6 +119,16 @@ def _error_kind(error: Exception, engine: str) -> str:
 
 
 @dataclass
+class Attachment:
+    """A file joined to a mail: its name as the recipient sees it, its bytes
+    and its media type."""
+
+    filename: str
+    content: bytes
+    content_type: str = "application/octet-stream"
+
+
+@dataclass
 class SendResult:
     """Provider acceptance, not proof of delivery. Retry policy belongs to callers.
 
@@ -183,10 +194,16 @@ class EmailSendService:
         html: str,
         from_email: Optional[str] = None,
         text: Optional[str] = None,
+        attachments: Optional[list[Attachment]] = None,
     ) -> bool:
         """Send one email, preserving the original signature and boolean result."""
         result = await self.send_message(
-            to=to, subject=subject, html=html, from_email=from_email, text=text
+            to=to,
+            subject=subject,
+            html=html,
+            from_email=from_email,
+            text=text,
+            attachments=attachments,
         )
         return result.ok
 
@@ -202,9 +219,11 @@ class EmailSendService:
         headers: dict[str, str] | None = None,
         configuration_set: str | None = None,
         tags: dict[str, str] | None = None,
+        attachments: list[Attachment] | None = None,
     ) -> SendResult:
         """Send to one recipient without raising provider/configuration errors.
 
+        ``attachments`` are joined to the mail as files, on every engine.
         ``configuration_set`` and ``tags`` apply to SES only. None selects the
         configured default set; an empty string disables it for this message.
         No automatic retry: a network timeout may follow provider acceptance.
@@ -226,6 +245,7 @@ class EmailSendService:
                 headers,
                 configuration_set,
                 tags,
+                attachments or [],
             )
         except Exception as error:
             logger.error(
@@ -250,6 +270,7 @@ class EmailSendService:
         headers: dict[str, str] | None,
         configuration_set: str | None,
         tags: dict[str, str] | None,
+        attachments: list[Attachment],
     ) -> SendResult:
         send_started = False
         try:
@@ -257,7 +278,7 @@ class EmailSendService:
                 message_id = f"log-{uuid4()}"
                 logger.info(
                     "Email simulé %s: from=%s to=%s subject=%s reply_to=%s headers=%s "
-                    "configuration_set=%s tags=%s html=%s text=%s",
+                    "configuration_set=%s tags=%s attachments=%s html=%s text=%s",
                     message_id,
                     sender,
                     to,
@@ -266,6 +287,7 @@ class EmailSendService:
                     headers,
                     configuration_set,
                     tags,
+                    [(a.filename, a.content_type, len(a.content)) for a in attachments],
                     html,
                     text,
                 )
@@ -293,6 +315,16 @@ class EmailSendService:
                     simple["Headers"] = [
                         {"Name": name, "Value": value}
                         for name, value in headers.items()
+                    ]
+                if attachments:
+                    simple["Attachments"] = [
+                        {
+                            "FileName": a.filename,
+                            "ContentType": a.content_type,
+                            "ContentDisposition": "ATTACHMENT",
+                            "RawContent": a.content,
+                        }
+                        for a in attachments
                     ]
                 payload = {
                     "FromEmailAddress": sender,
@@ -326,11 +358,21 @@ class EmailSendService:
                     payload["reply_to"] = reply_to
                 if headers:
                     payload["headers"] = headers
+                if attachments:
+                    payload["attachments"] = [
+                        {
+                            "filename": a.filename,
+                            "content": base64.b64encode(a.content).decode(),
+                            "content_type": a.content_type,
+                        }
+                        for a in attachments
+                    ]
                 send_started = True
                 response = resend.Emails.send(payload)
                 return SendResult(ok=True, message_id=(response or {}).get("id"))
             if self.engine == "sendgrid":
                 from sendgrid import SendGridAPIClient
+                from sendgrid.helpers.mail import Attachment as SendGridFile
                 from sendgrid.helpers.mail import Header, Mail
 
                 message = Mail(
@@ -344,6 +386,15 @@ class EmailSendService:
                     message.reply_to = reply_to
                 for name, value in (headers or {}).items():
                     message.header = Header(name, value)
+                for a in attachments:
+                    message.add_attachment(
+                        SendGridFile(
+                            file_content=base64.b64encode(a.content).decode(),
+                            file_name=a.filename,
+                            file_type=a.content_type,
+                            disposition="attachment",
+                        )
+                    )
                 client = SendGridAPIClient(self.sendgrid_api_key)
                 send_started = True
                 response = client.send(message)

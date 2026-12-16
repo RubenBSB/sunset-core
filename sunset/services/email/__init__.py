@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 # package; re-exported so `from sunset.services.email import EmailSendService`
 # works. `aioimaplib` (IMAP) is imported lazily in `_connect`, so importing the
 # sender never pulls the IMAP dependency.
-from .send import EmailSendService, SendResult, get_email_sender
+from .send import Attachment, EmailSendService, SendResult, get_email_sender
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +23,7 @@ __all__ = [
     "EmailService",
     "get_email_service",
     "EmailSendService",
+    "Attachment",
     "SendResult",
     "get_email_sender",
 ]
